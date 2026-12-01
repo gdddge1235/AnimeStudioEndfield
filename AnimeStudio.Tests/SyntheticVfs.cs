@@ -12,8 +12,10 @@ namespace AnimeStudio.Tests
         public byte[] Payload = Array.Empty<byte>();
         public bool Encrypted;
         public uint KeyId;
+        public uint? EncodedKeySelector;
         public byte[] Key = Array.Empty<byte>();
         public int CompressionType;
+        public bool PayloadAlreadyEncrypted;
         public long UncompressedSizeOverride = -1;
         public long OutputOffset;
 
@@ -56,7 +58,7 @@ namespace AnimeStudio.Tests
             foreach (var block in blocks)
             {
                 var payload = block.Payload;
-                if (block.Encrypted)
+                if (block.Encrypted && !block.PayloadAlreadyEncrypted)
                 {
                     payload = EndfieldStreamReference.Decrypt(block.Payload, block.Key, (uint)block.OutputOffset);
                 }
@@ -162,11 +164,19 @@ namespace AnimeStudio.Tests
 
                 if (block.Encrypted)
                 {
-                    var keyBits = BitOperations.RotateLeft(block.KeyId ^ 0xF74324EE, 18);
-                    var keyLow = (ushort)(keyBits & 0xFFFF);
-                    var keyHigh = (ushort)((keyBits >> 16) ^ keyLow ^ 0xA121);
-                    WriteUInt16BE(bytes, keyHigh);
-                    WriteUInt16BE(bytes, keyLow);
+                    if (block.EncodedKeySelector.HasValue)
+                    {
+                        WriteUInt16BE(bytes, (ushort)(block.EncodedKeySelector.Value >> 16));
+                        WriteUInt16BE(bytes, (ushort)block.EncodedKeySelector.Value);
+                    }
+                    else
+                    {
+                        var keyBits = BitOperations.RotateLeft(block.KeyId ^ 0xF74324EE, 18);
+                        var keyLow = (ushort)(keyBits & 0xFFFF);
+                        var keyHigh = (ushort)((keyBits >> 16) ^ keyLow ^ 0xA121);
+                        WriteUInt16BE(bytes, keyHigh);
+                        WriteUInt16BE(bytes, keyLow);
+                    }
                 }
             }
 

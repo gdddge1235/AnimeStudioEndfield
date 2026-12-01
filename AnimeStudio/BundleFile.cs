@@ -82,6 +82,7 @@ namespace AnimeStudio
             public uint uncompressedSize;
             public StorageBlockFlags flags;
             public uint? keyId;
+            public uint? encodedKeySelector;
 
             public override string ToString()
             {
@@ -92,6 +93,10 @@ namespace AnimeStudio
                 if (keyId.HasValue)
                 {
                     sb.Append($" | keyId: 0x{keyId.Value:X8}");
+                }
+                if (encodedKeySelector.HasValue)
+                {
+                    sb.Append($" | encodedKeySelector: 0x{encodedKeySelector.Value:X8}");
                 }
                 return sb.ToString();
             }

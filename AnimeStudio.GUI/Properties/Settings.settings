@@ -149,5 +149,8 @@
     <Setting Name="endfieldResourceKeyCache" Type="System.String" Scope="User">
       <Value Profile="(Default)">{}</Value>
     </Setting>
+    <Setting Name="endfieldVfsKeyDescriptor" Type="System.String" Scope="User">
+      <Value Profile="(Default)">9f5429e217acc84bf48135d9bd7601c7</Value>
+    </Setting>
   </Settings>
 </SettingsFile>

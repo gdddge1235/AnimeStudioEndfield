@@ -54,6 +54,49 @@ namespace AnimeStudio.Tests
                 Assert.BytesEqual(expected.AsSpan(90, 260), ReadAll(files[4]), "span.bin content");
             });
 
+            runner.Add("vfs: falls back to client-derived block transforms without online keys", () =>
+            {
+                var blocks = new[]
+                {
+                    new SyntheticBlock
+                    {
+                        Payload = Convert.FromHexString("D28A5B89"),
+                        Encrypted = true,
+                        KeyId = 0x1D7D4,
+                        EncodedKeySelector = 0xB0C1DD0B,
+                        CompressionType = 5,
+                        PayloadAlreadyEncrypted = true,
+                        UncompressedSizeOverride = 3,
+                    },
+                    new SyntheticBlock
+                    {
+                        Payload = Convert.FromHexString("EB5FE80E"),
+                        Encrypted = true,
+                        KeyId = 0x1D7D6,
+                        EncodedKeySelector = 0xB0C9DD0B,
+                        CompressionType = 5,
+                        PayloadAlreadyEncrypted = true,
+                        UncompressedSizeOverride = 3,
+                    },
+                };
+                var bundle = SyntheticVfs.Build(
+                    blocks,
+                    new[]
+                    {
+                        new SyntheticNode { Path = "first.bin", Offset = 0, Size = 3 },
+                        new SyntheticNode { Path = "second.bin", Offset = 3, Size = 3 },
+                    });
+
+                using var loaded = Load(bundle, new Dictionary<uint, byte[]>());
+
+                Assert.False(loaded.File.fileList.Any(file => file.HasUnavailableData),
+                    "client-derived selectors should make both blocks readable");
+                Assert.BytesEqual(new byte[] { 0x10, 0x20, 0x30 }, ReadAll(loaded.File.fileList[0]),
+                    "the first client-derived block");
+                Assert.BytesEqual(new byte[] { 0x10, 0x20, 0x30 }, ReadAll(loaded.File.fileList[1]),
+                    "the second client-derived block");
+            });
+
             runner.Add("vfs: a missing key only hides the affected block", () =>
             {
                 var plain0 = Pattern(100, 11);

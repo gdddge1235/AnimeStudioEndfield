@@ -10,6 +10,8 @@ namespace AnimeStudio
     {
         private List<BundleFile.StorageBlock> m_BlocksInfo;
         private List<BundleFile.Node> m_DirectoryInfo;
+        private readonly byte[] endfieldVfsKey;
+        private readonly bool usesCustomEndfieldVfsKey;
 
         public BundleFile.Header m_Header;
         public List<StreamFile> fileList;
@@ -22,6 +24,8 @@ namespace AnimeStudio
 
             if (game == GameType.ArknightsEndfield)
             {
+                endfieldVfsKey = EndfieldBundleCrypto.VfsKey;
+                usesCustomEndfieldVfsKey = !endfieldVfsKey.AsSpan().SequenceEqual(CryptoHelper.VFSAESKey);
                 EndfieldResourceKeyClient.RefreshIfDue();
             }
 
@@ -50,7 +54,18 @@ namespace AnimeStudio
             }
 
             reader.Position = Offset + blockInfosOffset;
-            ReadBlocksInfoAndDirectory(reader, game);
+            try
+            {
+                ReadBlocksInfoAndDirectory(reader, game);
+            }
+            catch (Exception ex) when (usesCustomEndfieldVfsKey
+                && ((int)m_Header.flags & 0x3F) != 0
+                && (ex is IOException or InvalidDataException or ArgumentOutOfRangeException or IndexOutOfRangeException))
+            {
+                Logger.ErrorSilently($"Skipping {reader.FileName} because its Endfield VFS block table could not be read with the configured descriptor.", ex);
+                fileList = new List<StreamFile>();
+                return;
+            }
 
             // go to data
             uint dataOffset;
@@ -83,7 +98,7 @@ namespace AnimeStudio
             if (((int)m_Header.flags & 0x3F) != 0)
             {
                 // compressed + encrypted
-                VFSUtils.DecryptBlock(blocksInfoBytes, game);
+                VFSUtils.DecryptBlock(blocksInfoBytes, game, endfieldVfsKey);
 
                 var uncompressedSize = m_Header.uncompressedBlocksInfoSize;
                 var blocksInfoBytesSpan = blocksInfoBytes.AsSpan(0, blocksInfoBytes.Length);
@@ -102,7 +117,7 @@ namespace AnimeStudio
                     blocksInfoUncompressedStream = new MemoryStream(uncompressedBytesSpan.ToArray());
                 } catch (Exception e)
                 {
-                    throw new IOException($"Lz4 decompression error {e.Message}");
+                    throw new IOException($"Lz4 decompression error {e.Message}", e);
                 } finally
                 {
                     ArrayPool<byte>.Shared.Return(uncompressedBytes);
@@ -167,10 +182,7 @@ namespace AnimeStudio
                     if (!decoded)
                     {
                         Logger.ErrorSilently(failure);
-                        unavailable.Add(new PartialVfsStream.Range(start, end, i));
-                        // Keep file offsets intact. PartialVfsStream guards reads into these ranges.
-                        blocksStream.SetLength(end);
-                        blocksStream.Position = end;
+                        MarkUnavailable(blocksStream, unavailable, new PartialVfsStream.Range(start, end, i));
                     }
                     continue;
                 }
@@ -200,14 +212,25 @@ namespace AnimeStudio
                         {
                             reader.BaseStream.ReadExactly(compressedBytesSpan);
 
-                            VFSUtils.DecryptBlock(compressedBytesSpan, game);
+                            VFSUtils.DecryptBlock(compressedBytesSpan, game, endfieldVfsKey);
 
-                            // LZ4Inv this time
-                            var numWrite = LZ4Inv.Instance.Decompress(compressedBytesSpan, uncompressedBytesSpan);
-                            if (numWrite != uncompressedSize)
+                            try
                             {
-                                throw new InvalidDataException($"VFS block {i} decompressed to {numWrite} bytes, expected {uncompressedSize}.");
+                                var numWrite = LZ4Inv.Instance.Decompress(compressedBytesSpan, uncompressedBytesSpan);
+                                if (numWrite != uncompressedSize)
+                                {
+                                    throw new InvalidDataException($"VFS block {i} decompressed to {numWrite} bytes, expected {uncompressedSize}.");
+                                }
                             }
+                            catch (Exception ex) when (usesCustomEndfieldVfsKey
+                                && (ex is InvalidDataException or ArgumentOutOfRangeException or IndexOutOfRangeException))
+                            {
+                                Logger.ErrorSilently($"Skipping Endfield VFS block {i} in {reader.FileName} after decoding with the configured descriptor.", ex);
+                                var start = blocksStream.Position;
+                                MarkUnavailable(blocksStream, unavailable, new PartialVfsStream.Range(start, checked(start + uncompressedSize), i));
+                                break;
+                            }
+
                             blocksStream.Write(uncompressedBytesSpan);
                         }
                         finally
@@ -228,6 +251,14 @@ namespace AnimeStudio
             return unavailable;
         }
 
+        private static void MarkUnavailable(Stream blocksStream, List<PartialVfsStream.Range> unavailable, PartialVfsStream.Range range)
+        {
+            unavailable.Add(range);
+            // Keep file offsets intact. PartialVfsStream guards reads into these ranges.
+            blocksStream.SetLength(range.End);
+            blocksStream.Position = range.End;
+        }
+
         private static bool TryReadEncryptedBlock(
             FileReader reader,
             Stream blocksStream,
@@ -238,55 +269,51 @@ namespace AnimeStudio
         {
             failure = null;
             var compressedSize = checked((int)blockInfo.compressedSize);
-            var uncompressedSize = checked((int)blockInfo.uncompressedSize);
             var compressedBytes = ArrayPool<byte>.Shared.Rent(compressedSize);
-            byte[] uncompressedBytes = null;
+            var candidateBytes = ArrayPool<byte>.Shared.Rent(compressedSize);
 
             try
             {
                 var compressedSpan = compressedBytes.AsSpan(0, compressedSize);
+                var candidateSpan = candidateBytes.AsSpan(0, compressedSize);
                 reader.BaseStream.ReadExactly(compressedSpan);
 
-                if (!blockInfo.keyId.HasValue
-                    || !EndfieldBundleKeyStore.TryGetKey(blockInfo.keyId.Value, out var key))
+                string onlineFailure = null;
+                if (blockInfo.keyId.HasValue
+                    && EndfieldBundleKeyStore.TryGetKey(blockInfo.keyId.Value, out var key))
                 {
-                    failure = blockInfo.keyId.HasValue
-                        ? $"Endfield VFS block {blockIndex} key 0x{blockInfo.keyId.Value:X8} is unavailable."
-                        : $"Endfield VFS block {blockIndex} has no decoded key ID.";
-                    return false;
+                    compressedSpan.CopyTo(candidateSpan);
+                    EndfieldBundleCrypto.DecryptBlockPayload(candidateSpan, key, outputOffset);
+                    if (TryWriteDecryptedBlock(candidateSpan, blocksStream, blockInfo, blockIndex, out onlineFailure))
+                    {
+                        return true;
+                    }
                 }
 
-                EndfieldBundleCrypto.DecryptBlockPayload(compressedSpan, key, outputOffset);
-
-                switch ((int)(blockInfo.flags & StorageBlockFlags.CompressionTypeMask))
+                if (blockInfo.encodedKeySelector.HasValue
+                    && blockInfo.flags == (StorageBlockFlags)0x85)
                 {
-                    case 0:
-                        if (compressedSize != uncompressedSize)
-                        {
-                            failure = $"Endfield VFS block {blockIndex} has inconsistent uncompressed sizes.";
-                            return false;
-                        }
-
-                        blocksStream.Write(compressedSpan);
+                    compressedSpan.CopyTo(candidateSpan);
+                    if (EndfieldBundleCrypto.TryDecryptEmbeddedBlockPayload(candidateSpan, blockInfo.encodedKeySelector.Value)
+                        && TryWriteDecryptedBlock(candidateSpan, blocksStream, blockInfo, blockIndex, out failure))
+                    {
                         return true;
+                    }
 
-                    case 5:
-                        uncompressedBytes = ArrayPool<byte>.Shared.Rent(uncompressedSize);
-                        var outputSpan = uncompressedBytes.AsSpan(0, uncompressedSize);
-                        var written = LZ4Inv.Instance.Decompress(compressedSpan, outputSpan);
-                        if (written != uncompressedSize)
-                        {
-                            failure = $"Endfield VFS block {blockIndex} decompressed to {written} bytes, expected {uncompressedSize}.";
-                            return false;
-                        }
-
-                        blocksStream.Write(outputSpan);
-                        return true;
-
-                    default:
-                        failure = $"Endfield VFS block {blockIndex} uses unsupported compression type {(int)(blockInfo.flags & StorageBlockFlags.CompressionTypeMask)}.";
-                        return false;
+                    if (failure == null)
+                    {
+                        failure = $"Endfield VFS block {blockIndex} has unsupported client-derived selector 0x{blockInfo.encodedKeySelector.Value:X8}.";
+                    }
                 }
+
+                failure ??= blockInfo.keyId.HasValue
+                    ? $"Endfield VFS block {blockIndex} key 0x{blockInfo.keyId.Value:X8} is unavailable."
+                    : $"Endfield VFS block {blockIndex} has no decoded key ID.";
+                if (!string.IsNullOrEmpty(onlineFailure))
+                {
+                    failure += $" Online-key attempt failed: {onlineFailure}";
+                }
+                return false;
             }
             catch (Exception ex)
             {
@@ -296,10 +323,65 @@ namespace AnimeStudio
             finally
             {
                 ArrayPool<byte>.Shared.Return(compressedBytes, clearArray: true);
-                if (uncompressedBytes != null)
-                {
-                    ArrayPool<byte>.Shared.Return(uncompressedBytes, clearArray: true);
-                }
+                ArrayPool<byte>.Shared.Return(candidateBytes, clearArray: true);
+            }
+        }
+
+        private static bool TryWriteDecryptedBlock(
+            ReadOnlySpan<byte> compressedBytes,
+            Stream blocksStream,
+            BundleFile.StorageBlock blockInfo,
+            int blockIndex,
+            out string failure)
+        {
+            failure = null;
+            var uncompressedSize = checked((int)blockInfo.uncompressedSize);
+
+            switch ((int)(blockInfo.flags & StorageBlockFlags.CompressionTypeMask))
+            {
+                case 0:
+                    if (compressedBytes.Length != uncompressedSize)
+                    {
+                        failure = $"Endfield VFS block {blockIndex} has inconsistent uncompressed sizes.";
+                        return false;
+                    }
+
+                    blocksStream.Write(compressedBytes);
+                    return true;
+
+                case 5:
+                    var uncompressedBytes = ArrayPool<byte>.Shared.Rent(uncompressedSize);
+                    try
+                    {
+                        var outputSpan = uncompressedBytes.AsSpan(0, uncompressedSize);
+                        int written;
+                        try
+                        {
+                            written = LZ4Inv.Instance.Decompress(compressedBytes, outputSpan);
+                        }
+                        catch (Exception ex)
+                        {
+                            failure = ex.Message;
+                            return false;
+                        }
+
+                        if (written != uncompressedSize)
+                        {
+                            failure = $"Endfield VFS block {blockIndex} decompressed to {written} bytes, expected {uncompressedSize}.";
+                            return false;
+                        }
+
+                        blocksStream.Write(outputSpan);
+                        return true;
+                    }
+                    finally
+                    {
+                        ArrayPool<byte>.Shared.Return(uncompressedBytes, clearArray: true);
+                    }
+
+                default:
+                    failure = $"Endfield VFS block {blockIndex} uses unsupported compression type {(int)(blockInfo.flags & StorageBlockFlags.CompressionTypeMask)}.";
+                    return false;
             }
         }
 

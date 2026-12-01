@@ -245,6 +245,7 @@ namespace AnimeStudio
 
                     var keyPart1 = reader.ReadUInt16();
                     var keyPart2 = reader.ReadUInt16();
+                    blocks[^1].encodedKeySelector = ((uint)keyPart1 << 16) | keyPart2;
                     var encodedKeyId = BitConcat((ushort)(keyPart1 ^ keyPart2 ^ 0xA121), keyPart2);
                     blocks[^1].keyId = BitOperations.RotateRight(encodedKeyId, 18) ^ 0xF74324EE;
                 }
@@ -404,21 +405,18 @@ namespace AnimeStudio
             return nodes;
         }
 
-        public static void DecryptBlock(Span<byte> buffer, GameType game)
+        public static void DecryptBlock(Span<byte> buffer, GameType game, byte[] endfieldVfsKey)
         {
-            switch (game)
+            var (sBox, key, iv, xorKey) = game switch
             {
-                case GameType.ArknightsEndfield:
-                    VFSAES.InitKeys(CryptoHelper.VFSAESSBox, CryptoHelper.VFSAESKey, CryptoHelper.VFSAESIV, 0xF19AB7752CDD0196UL);
-                    break;
-                case GameType.ArknightsEndfieldCB3:
-                    VFSAES.InitKeys(CryptoHelper.VFSCB3AESSBox, CryptoHelper.VFSCB3AESKey, CryptoHelper.VFSCB3AESIV, 0xDEA1BEEF2AF3BA0EUL);
-                    break;
-            }
+                GameType.ArknightsEndfield => (CryptoHelper.VFSAESSBox, endfieldVfsKey, CryptoHelper.VFSAESIV, 0xF19AB7752CDD0196UL),
+                GameType.ArknightsEndfieldCB3 => (CryptoHelper.VFSCB3AESSBox, CryptoHelper.VFSCB3AESKey, CryptoHelper.VFSCB3AESIV, 0xDEA1BEEF2AF3BA0EUL),
+                _ => throw new ArgumentOutOfRangeException(nameof(game)),
+            };
 
             if (buffer.Length <= 256)
             {
-                var dec = VFSAES.Decrypt(buffer.ToArray());
+                var dec = VFSAES.Decrypt(buffer.ToArray(), sBox, key, iv, xorKey);
                 dec.CopyTo(buffer);
             } else
             {
@@ -433,7 +431,7 @@ namespace AnimeStudio
                 for (int i = 0; i < Math.Min(numBlocksFloor, 256); i++)
                     buffer.Slice(i * 16, step).CopyTo(decBuffer.Slice((int)(i * step), step));
 
-                decBuffer = VFSAES.Decrypt(decBuffer.ToArray());
+                decBuffer = VFSAES.Decrypt(decBuffer.ToArray(), sBox, key, iv, xorKey);
 
                 for (int i = 0; i < Math.Min(numBlocksFloor, 256); i++)
                     decBuffer.Slice(i * step, step).CopyTo(buffer.Slice((int)(i * 16), step));
@@ -462,16 +460,18 @@ namespace AnimeStudio
             XORKey = VFSXORKey;
         }
 
-        public static byte[] Decrypt(byte[] ciphertext)
+        public static byte[] Decrypt(byte[] ciphertext) => Decrypt(ciphertext, SBox, Key, IV, XORKey);
+
+        internal static byte[] Decrypt(byte[] ciphertext, byte[] sBox, byte[] key, byte[] iv, ulong xorKey)
         {
-            byte[] iv = IV;
+            var keyMats = ExpandKey(key, sBox);
             List<byte[]> blocks = new();
             byte[] previous = iv.ToArray();
 
             foreach (var ct in SplitBlocks(ciphertext))
             {
                 // encrypt IV
-                byte[] block = EncryptBlock(previous);
+                byte[] block = EncryptBlock(previous, keyMats, sBox);
                 // xor keystream with ciphertext
                 byte[] pt = new byte[ct.Length];
                 for (int i = 0; i < ct.Length; i++) pt[i] = (byte)(ct[i] ^ block[i]);
@@ -482,11 +482,11 @@ namespace AnimeStudio
 
                 for (int i = 0; i < 16; i++)
                 {
-                    ulong shiftSrc = XORKey >> (count & 0x38);
+                    ulong shiftSrc = xorKey >> (count & 0x38);
                     byte temp = (byte)(block[i] ^ (31 * i) ^ (byte)shiftSrc);
                     count += 8;
                     temp = (byte)((((temp >> 5) | (8 * temp)) & 0xFF));
-                    temp = SBox[temp];
+                    temp = sBox[temp];
                     nextIv[i] = temp;
                 }
                 // next IV
@@ -496,9 +496,8 @@ namespace AnimeStudio
             return blocks.SelectMany(b => b).ToArray();
         }
 
-        private static byte[] EncryptBlock(byte[] plaintext)
+        private static byte[] EncryptBlock(byte[] plaintext, List<byte[,]> keyMats, byte[] sBox)
         {
-            List<byte[,]> keyMats = ExpandKey();
             int nRounds = 10;
             var state = BytesToMatrix(plaintext);
 
@@ -506,13 +505,13 @@ namespace AnimeStudio
 
             for (int r = 1; r < nRounds; r++)
             {
-                SubBytes(state);
+                SubBytes(state, sBox);
                 ShiftRows(state);
                 MixColumns(state);
                 AddRoundKey(state, keyMats[r]);
             }
 
-            SubBytes(state);
+            SubBytes(state, sBox);
             ShiftRows(state);
             AddRoundKey(state, keyMats[^1]);
 
@@ -526,11 +525,11 @@ namespace AnimeStudio
                 yield return msg.Skip(i).Take(blockSize).ToArray();
         }
 
-        private static void SubBytes(List<byte[]> s)
+        private static void SubBytes(List<byte[]> s, byte[] sBox)
         {
             for (int i = 0; i < 4; i++)
                 for (int j = 0; j < 4; j++)
-                    s[i][j] = SBox[s[i][j]];
+                    s[i][j] = sBox[s[i][j]];
         }
 
         private static void ShiftRows(List<byte[]> s)
@@ -567,10 +566,9 @@ namespace AnimeStudio
 
 
         // key expansion
-        private static List<byte[,]> ExpandKey()
+        private static List<byte[,]> ExpandKey(byte[] masterKey, byte[] sBox)
         {
             int nRounds = 10; // 16 bytes keys
-            byte[] masterKey = Key;
             List<byte[]> keyCols = BytesToMatrix(masterKey);
             int iterationSize = masterKey.Length / 4;
             int i = 1;
@@ -588,14 +586,14 @@ namespace AnimeStudio
                     word[^1] = first;
 
                     // sbox
-                    for (int k = 0; k < 4; k++) word[k] = SBox[word[k]];
+                    for (int k = 0; k < 4; k++) word[k] = sBox[word[k]];
 
                     word[0] ^= rCon[i];
                     i++;
                 }
                 else if (masterKey.Length == 32 && keyCols.Count % iterationSize == 4)
                 {
-                    for (int k = 0; k < 4; k++) word[k] = SBox[word[k]];
+                    for (int k = 0; k < 4; k++) word[k] = sBox[word[k]];
                 }
 
                 byte[] prev = keyCols[keyCols.Count - iterationSize];

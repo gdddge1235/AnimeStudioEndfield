@@ -3434,7 +3434,7 @@ namespace AnimeStudio.GUI
                 settings.endfieldResourcePackageVersion,
                 settings.endfieldResourceRandStr);
 
-            using var form = new EndfieldResourceKeySettingsForm(request);
+            using var form = new EndfieldResourceKeySettingsForm(request, settings.endfieldVfsKeyDescriptor);
             if (form.ShowDialog(this) != DialogResult.OK)
             {
                 return;
@@ -3445,6 +3445,7 @@ namespace AnimeStudio.GUI
             settings.endfieldResourceGameVersion = form.GameVersion;
             settings.endfieldResourcePackageVersion = form.PackageVersion;
             settings.endfieldResourceRandStr = form.RandStr;
+            settings.endfieldVfsKeyDescriptor = form.VfsKeyDescriptor;
             settings.Save();
             ConfigureEndfieldResourceKeyClient();
 
@@ -3457,6 +3458,12 @@ namespace AnimeStudio.GUI
         private static void ConfigureEndfieldResourceKeyClient()
         {
             var settings = Properties.Settings.Default;
+            if (!EndfieldBundleCrypto.TrySetVfsKeyDescriptor(settings.endfieldVfsKeyDescriptor))
+            {
+                EndfieldBundleCrypto.TrySetVfsKeyDescriptor(EndfieldBundleCrypto.DefaultVfsKeyDescriptor);
+                Logger.ErrorSilently("The saved Endfield VFS key descriptor is invalid. Using the default descriptor.");
+            }
+
             var request = new EndfieldResourceKeyRequest(
                 settings.endfieldResourceAppCode,
                 settings.endfieldResourcePlatform,

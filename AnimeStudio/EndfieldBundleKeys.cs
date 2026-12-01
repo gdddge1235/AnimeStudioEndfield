@@ -5,6 +5,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading;
 
 namespace AnimeStudio
 {
@@ -56,7 +57,52 @@ namespace AnimeStudio
 
     public static class EndfieldBundleCrypto
     {
+        public const string DefaultVfsKeyDescriptor = "9f5429e217acc84bf48135d9bd7601c7";
+
         private const string LatestResourcesValueText = "J5UrEzDfdeCNM/Kdt+2SjBjygRZWi0AhvuVePAoQYjg=";
+        private static byte[] vfsKey;
+
+        internal static byte[] VfsKey => Volatile.Read(ref vfsKey) ?? CryptoHelper.VFSAESKey;
+
+        private readonly record struct StreamSubstitution(byte Position, byte Multiplier, byte IndexMask, byte OutputMask);
+
+        // Client-derived schedules for the two observed 0x85 selectors. These
+        // values were cross-checked against AKEDatabase's independent decoder.
+        private static readonly byte[] SelectorB0C1DD0BTemplate =
+        {
+            0xD1, 0x9A, 0x00, 0x00, 0x83, 0x00, 0x00, 0x94,
+            0x00, 0x00, 0x6B, 0x7C, 0x00, 0x49, 0xEE, 0x00,
+        };
+
+        private static readonly StreamSubstitution[] SelectorB0C1DD0BLowRules =
+        {
+            new(12, 2, 0x5E, 0x83), new(9, 1, 0x2E, 0x6F),
+            new(6, 1, 0x5B, 0x46), new(3, 3, 0xF9, 0x82),
+        };
+
+        private static readonly StreamSubstitution[] SelectorB0C1DD0BHighRules =
+        {
+            new(8, 3, 0xDB, 0x20), new(5, 2, 0x4B, 0x0B),
+            new(2, 1, 0xCD, 0x27), new(15, 1, 0xF8, 0xC8),
+        };
+
+        private static readonly byte[] SelectorB0C9DD0BTemplate =
+        {
+            0xE8, 0x4F, 0x00, 0x00, 0x04, 0x00, 0x00, 0xDE,
+            0x00, 0x00, 0x03, 0xAF, 0x00, 0x40, 0xE5, 0x00,
+        };
+
+        private static readonly StreamSubstitution[] SelectorB0C9DD0BLowRules =
+        {
+            new(12, 2, 0x5A, 0x02), new(9, 1, 0xEF, 0xA0),
+            new(6, 1, 0x53, 0x74), new(3, 3, 0x04, 0x71),
+        };
+
+        private static readonly StreamSubstitution[] SelectorB0C9DD0BHighRules =
+        {
+            new(8, 3, 0x85, 0xDB), new(5, 2, 0x31, 0x4E),
+            new(2, 1, 0xA2, 0x53), new(15, 1, 0x6C, 0x2B),
+        };
 
         private static readonly uint[] CounterSeed =
         {
@@ -65,6 +111,41 @@ namespace AnimeStudio
             0x49770EF2 ^ 0x27B4D6F8,
             0x931CBA65 ^ 0xA5C31E90,
         };
+
+        public static bool TrySetVfsKeyDescriptor(string descriptor)
+        {
+            if (!TryDecodeKeyDescriptor(descriptor, out var key))
+            {
+                return false;
+            }
+
+            Volatile.Write(ref vfsKey, key);
+            return true;
+        }
+
+        public static bool TryDecodeKeyDescriptor(string descriptor, out byte[] key)
+        {
+            descriptor = descriptor?.Trim();
+            if (descriptor?.Length != 32 || !descriptor.All(char.IsAsciiHexDigit))
+            {
+                key = null;
+                return false;
+            }
+
+            key = DecodeHexKeyDescriptor(descriptor);
+            return true;
+        }
+
+        internal static byte[] DecodeHexKeyDescriptor(string descriptor)
+        {
+            var key = Convert.FromHexString(descriptor);
+            for (var i = 0; i < key.Length; i++)
+            {
+                key[i] ^= 0xA5;
+            }
+
+            return key;
+        }
 
         public static bool TryDecodeResourceKeyValue(string encryptedValue, out byte[] key, out string error)
         {
@@ -92,20 +173,12 @@ namespace AnimeStudio
 
                 using var decryptor = aes.CreateDecryptor();
                 var plaintext = decryptor.TransformFinalBlock(ciphertext, 0, ciphertext.Length);
-                var descriptor = Encoding.UTF8.GetString(plaintext).Trim();
-                if (descriptor.Length != 32)
+                if (!TryDecodeKeyDescriptor(Encoding.UTF8.GetString(plaintext), out key))
                 {
                     error = "decrypted descriptor must contain 32 hexadecimal characters";
                     return false;
                 }
 
-                var descriptorBytes = Convert.FromHexString(descriptor);
-                for (var i = 0; i < descriptorBytes.Length; i++)
-                {
-                    descriptorBytes[i] ^= 0xA5;
-                }
-
-                key = descriptorBytes;
                 return true;
             }
             catch (Exception ex) when (ex is FormatException or CryptographicException or ArgumentException)
@@ -146,6 +219,79 @@ namespace AnimeStudio
 
                 dataOffset += count;
                 absoluteOffset += (uint)count;
+            }
+        }
+
+        /// <summary>
+        /// Applies the client-derived stream transform selected by an encrypted
+        /// Endfield storage block's encoded four-byte extension.
+        /// </summary>
+        public static bool TryDecryptEmbeddedBlockPayload(Span<byte> data, uint encodedKeySelector)
+        {
+            byte[] initialStream;
+            byte lowMask;
+            StreamSubstitution[] lowRules;
+            byte highMask;
+            StreamSubstitution[] highRules;
+
+            switch (encodedKeySelector)
+            {
+                case 0xB0C1DD0B:
+                    initialStream = SelectorB0C1DD0BTemplate;
+                    lowMask = 0xF6;
+                    lowRules = SelectorB0C1DD0BLowRules;
+                    highMask = 0xF7;
+                    highRules = SelectorB0C1DD0BHighRules;
+                    break;
+                case 0xB0C9DD0B:
+                    initialStream = SelectorB0C9DD0BTemplate;
+                    lowMask = 0x03;
+                    lowRules = SelectorB0C9DD0BLowRules;
+                    highMask = 0x39;
+                    highRules = SelectorB0C9DD0BHighRules;
+                    break;
+                default:
+                    return false;
+            }
+
+            Span<byte> stream = stackalloc byte[16];
+            initialStream.CopyTo(stream);
+            Span<byte> products = stackalloc byte[4];
+
+            for (var offset = 0; offset < data.Length; offset += 16)
+            {
+                var blockCounter = (uint)(offset / 16);
+                UpdateEmbeddedStream(stream, (byte)blockCounter, lowMask, lowRules, products);
+                UpdateEmbeddedStream(stream, (byte)(blockCounter >> 8), highMask, highRules, products);
+
+                var count = Math.Min(16, data.Length - offset);
+                for (var i = 0; i < count; i++)
+                {
+                    data[offset + i] ^= stream[i];
+                }
+            }
+
+            return true;
+        }
+
+        private static void UpdateEmbeddedStream(
+            Span<byte> stream,
+            byte counterByte,
+            byte counterMask,
+            StreamSubstitution[] rules,
+            Span<byte> products)
+        {
+            var sBox = CryptoHelper.VFSAESSBox;
+            var value = sBox[counterByte ^ counterMask];
+            var doubled = XTime(value);
+            products[0] = 0;
+            products[1] = value;
+            products[2] = doubled;
+            products[3] = (byte)(doubled ^ value);
+
+            foreach (var rule in rules)
+            {
+                stream[rule.Position] = (byte)(sBox[products[rule.Multiplier] ^ rule.IndexMask] ^ rule.OutputMask);
             }
         }
 

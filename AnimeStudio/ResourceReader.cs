@@ -67,6 +67,10 @@ namespace AnimeStudio
         public byte[] GetData()
         {
             var binaryReader = GetReader();
+            if (binaryReader.BaseStream is PartialVfsStream partial)
+            {
+                partial.RequireAvailable(offset, size);
+            }
             binaryReader.BaseStream.Position = offset;
             return binaryReader.ReadBytes((int)size);
         }
@@ -74,6 +78,10 @@ namespace AnimeStudio
         public void GetData(byte[] buff)
         {
             var binaryReader = GetReader();
+            if (binaryReader.BaseStream is PartialVfsStream partial)
+            {
+                partial.RequireAvailable(offset, size);
+            }
             binaryReader.BaseStream.Position = offset;
             binaryReader.Read(buff, 0, (int)size);
         }

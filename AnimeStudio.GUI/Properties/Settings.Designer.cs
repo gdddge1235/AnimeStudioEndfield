@@ -613,5 +613,17 @@ namespace AnimeStudio.GUI.Properties {
                 this["endfieldResourceKeyCache"] = value;
             }
         }
+
+        [global::System.Configuration.UserScopedSettingAttribute()]
+        [global::System.Diagnostics.DebuggerNonUserCodeAttribute()]
+        [global::System.Configuration.DefaultSettingValueAttribute("9f5429e217acc84bf48135d9bd7601c7")]
+        public string endfieldVfsKeyDescriptor {
+            get {
+                return ((string)(this["endfieldVfsKeyDescriptor"]));
+            }
+            set {
+                this["endfieldVfsKeyDescriptor"] = value;
+            }
+        }
     }
 }
